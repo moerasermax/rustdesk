@@ -450,6 +450,9 @@ pub struct Connection {
     tx_post_seq: mpsc::UnboundedSender<(String, Value)>,
     conn_audit_primary_auth: ConnAuditPrimaryAuth,
     conn_audit_two_factor: ConnAuditTwoFactor,
+    tx_kms_gate: mpsc::UnboundedSender<super::kms_gate::Outcome>, // tkflyc-kms
+    kms_gate_pending: bool,                                       // tkflyc-kms
+    kms_gate_password_possible: bool,                             // tkflyc-kms
     // Tracks read job IDs delegated to CM process.
     // When a read job is delegated to CM (via FS::ReadFile), the job id is added here.
     // Used to filter stale responses (FileBlockFromCM, FileReadDone, etc.) for
@@ -556,6 +559,8 @@ impl Connection {
         let (tx_video, mut rx_video) = mpsc::unbounded_channel::<(Instant, Arc<Message>)>();
         let (tx_input, _rx_input) = std_mpsc::channel();
         let (tx_from_authed, mut rx_from_authed) = mpsc::unbounded_channel::<ipc::Data>();
+        let (tx_kms_gate, mut rx_kms_gate) =
+            mpsc::unbounded_channel::<super::kms_gate::Outcome>(); // tkflyc-kms
         let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
         let (tx_post_seq, rx_post_seq) = mpsc::unbounded_channel();
         tokio::spawn(async move {
@@ -662,6 +667,9 @@ impl Connection {
             terminal_generic_service: None,
             conn_audit_primary_auth: ConnAuditPrimaryAuth::None,
             conn_audit_two_factor: ConnAuditTwoFactor::None,
+            tx_kms_gate,                       // tkflyc-kms
+            kms_gate_pending: false,           // tkflyc-kms
+            kms_gate_password_possible: false, // tkflyc-kms
         };
         let addr = hbb_common::try_into_v4(addr);
         if !conn.on_open(addr).await {
@@ -749,6 +757,34 @@ impl Connection {
                 _ = login_deadline(conn.authorized, started) => {
                     conn.on_close("Timeout", true).await;
                     break;
+                }
+                // tkflyc-kms
+                Some(outcome) = rx_kms_gate.recv() => {
+                    conn.kms_gate_pending = false;
+                    if conn.authorized {
+                        log::info!("[kms-gate] ignore {:?}, already authorized", outcome);
+                    } else if outcome == super::kms_gate::Outcome::Allow {
+                        conn.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::Click);
+                        conn.trusted_device = None;
+                        conn.require_2fa.take();
+                        if !conn.send_logon_response_and_keep_alive().await {
+                            break;
+                        }
+                        conn.try_start_cm(conn.lr.my_id.clone(), conn.lr.my_name.clone(), conn.authorized);
+                        if conn.port_forward_socket.is_some() {
+                            break;
+                        }
+                    } else if outcome == super::kms_gate::Outcome::Unavailable
+                        && conn.kms_gate_password_possible
+                    {
+                        log::info!("[kms-gate] not approved, keep connection for password login");
+                    } else {
+                        conn.chat_unanswered = false;
+                        conn.file_transferred = false;
+                        conn.send_close_reason_no_retry("").await;
+                        conn.on_close("kms gate", true).await;
+                        break;
+                    }
                 }
                 Some(data) = rx_from_cm.recv() => {
                     match data {
@@ -2396,6 +2432,16 @@ impl Connection {
         });
     }
 
+    // tkflyc-kms
+    fn kms_gate_request(&mut self, peer_id: String, name: String, password_possible: bool) {
+        if self.kms_gate_pending {
+            return;
+        }
+        self.kms_gate_pending = true;
+        self.kms_gate_password_possible = password_possible;
+        super::kms_gate::spawn_approval(self.ip.clone(), peer_id, name, self.tx_kms_gate.clone());
+    }
+
     #[inline]
     fn send_to_cm(&mut self, data: ipc::Data) {
         self.tx_to_cm.send(data).ok();
@@ -3050,7 +3096,12 @@ impl Connection {
                         return keep_alive;
                     }
                 }
-                self.try_start_cm(lr.my_id, lr.my_name, false);
+                if super::kms_gate::enabled() {
+                    // tkflyc-kms
+                    self.kms_gate_request(lr.my_id, lr.my_name, false);
+                } else {
+                    self.try_start_cm(lr.my_id, lr.my_name, false);
+                }
                 if hbb_common::get_version_number(&lr.version)
                     >= hbb_common::get_version_number("1.2.0")
                 {
@@ -3071,8 +3122,22 @@ impl Connection {
                         return keep_alive;
                     }
                 }
-                self.try_start_cm(lr.my_id, lr.my_name, false);
+                if super::kms_gate::enabled() {
+                    // tkflyc-kms
+                    self.kms_gate_request(lr.my_id, lr.my_name, true);
+                } else {
+                    self.try_start_cm(lr.my_id, lr.my_name, false);
+                }
             } else {
+                // tkflyc-kms
+                if super::kms_gate::enabled()
+                    && super::kms_gate::fallback().await == super::kms_gate::Fallback::Deny
+                {
+                    self.send_login_error(super::kms_gate::PASSWORD_DENIED_MSG)
+                        .await;
+                    sleep(1.).await;
+                    return false;
+                }
                 let (failure, res) = self.check_failure(0).await;
                 if !res {
                     return true;
@@ -3082,7 +3147,12 @@ impl Connection {
                     self.check_update_temporary_password(false);
                     self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_WRONG)
                         .await;
-                    self.try_start_cm(lr.my_id, lr.my_name, false);
+                    if super::kms_gate::enabled() {
+                        // tkflyc-kms
+                        self.kms_gate_request(lr.my_id, lr.my_name, true);
+                    } else {
+                        self.try_start_cm(lr.my_id, lr.my_name, false);
+                    }
                 } else {
                     self.update_failure_with_scope(failure, true, 0, FailureScope::Default);
                     if !self.begin_trusted_device().await {
