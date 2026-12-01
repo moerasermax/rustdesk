@@ -40,6 +40,8 @@ const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 const FALLBACK_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub const PASSWORD_DENIED_MSG: &str = "Password login is only accepted when the approval service is unreachable. Clear the saved password and reconnect to request approval.";
+// Shown on the controlling side while it waits. A build without the translation shows it as is.
+pub const WAITING_MSG: &str = "Waiting for KMS approval...";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fallback {

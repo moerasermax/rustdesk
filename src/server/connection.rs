@@ -453,6 +453,7 @@ pub struct Connection {
     tx_kms_gate: mpsc::UnboundedSender<super::kms_gate::Outcome>, // tkflyc-kms
     kms_gate_pending: bool,                                       // tkflyc-kms
     kms_gate_password_possible: bool,                             // tkflyc-kms
+    kms_gate_waiting_shown: bool,                                 // tkflyc-kms
     // Tracks read job IDs delegated to CM process.
     // When a read job is delegated to CM (via FS::ReadFile), the job id is added here.
     // Used to filter stale responses (FileBlockFromCM, FileReadDone, etc.) for
@@ -670,6 +671,7 @@ impl Connection {
             tx_kms_gate,                       // tkflyc-kms
             kms_gate_pending: false,           // tkflyc-kms
             kms_gate_password_possible: false, // tkflyc-kms
+            kms_gate_waiting_shown: false,     // tkflyc-kms
         };
         let addr = hbb_common::try_into_v4(addr);
         if !conn.on_open(addr).await {
@@ -761,6 +763,7 @@ impl Connection {
                 // tkflyc-kms
                 Some(outcome) = rx_kms_gate.recv() => {
                     conn.kms_gate_pending = false;
+                    let waiting_shown = std::mem::take(&mut conn.kms_gate_waiting_shown);
                     if conn.authorized {
                         log::info!("[kms-gate] ignore {:?}, already authorized", outcome);
                     } else if outcome == super::kms_gate::Outcome::Allow {
@@ -778,6 +781,11 @@ impl Connection {
                         && conn.kms_gate_password_possible
                     {
                         log::info!("[kms-gate] not approved, keep connection for password login");
+                        if waiting_shown {
+                            // Put the password prompt back in place of the waiting dialog.
+                            conn.send_login_error(crate::client::LOGIN_MSG_PASSWORD_EMPTY)
+                                .await;
+                        }
                     } else {
                         conn.chat_unanswered = false;
                         conn.file_transferred = false;
@@ -2453,6 +2461,22 @@ impl Connection {
         super::kms_gate::spawn_approval(self.ip.clone(), peer_id, name, self.tx_kms_gate.clone());
     }
 
+    // tkflyc-kms
+    async fn kms_gate_show_waiting(&mut self) {
+        // The controlling side shows its password prompt when it logs in without a password.
+        // Replace it with a waiting dialog; the main loop puts the prompt back if a password
+        // becomes usable.
+        let mut msg_out = Message::new();
+        msg_out.set_message_box(MessageBox {
+            msgtype: "wait-remote-accept-nook".to_owned(),
+            title: "Prompt".to_owned(),
+            text: super::kms_gate::WAITING_MSG.to_owned(),
+            ..Default::default()
+        });
+        self.send(msg_out).await;
+        self.kms_gate_waiting_shown = true;
+    }
+
     #[inline]
     fn send_to_cm(&mut self, data: ipc::Data) {
         self.tx_to_cm.send(data).ok();
@@ -3110,6 +3134,8 @@ impl Connection {
                 if super::kms_gate::enabled() {
                     // tkflyc-kms
                     self.kms_gate_request(lr.my_id, lr.my_name, false);
+                    self.kms_gate_show_waiting().await;
+                    return true;
                 } else {
                     self.try_start_cm(lr.my_id, lr.my_name, false);
                 }
@@ -3136,6 +3162,7 @@ impl Connection {
                 if super::kms_gate::enabled() {
                     // tkflyc-kms
                     self.kms_gate_request(lr.my_id, lr.my_name, true);
+                    self.kms_gate_show_waiting().await;
                 } else {
                     self.try_start_cm(lr.my_id, lr.my_name, false);
                 }
