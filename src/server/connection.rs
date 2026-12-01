@@ -788,6 +788,12 @@ impl Connection {
                 }
                 Some(data) = rx_from_cm.recv() => {
                     match data {
+                        // tkflyc-kms: with the gate enabled, click-to-accept in the connection
+                        // manager must not authorize a connection; only the gate (or the
+                        // fallback password) does.
+                        ipc::Data::Authorize if super::kms_gate::enabled() => {
+                            log::warn!("[kms-gate] ignore authorize from connection manager");
+                        }
                         ipc::Data::Authorize => {
                             conn.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::Click);
                             conn.trusted_device = None;
@@ -2434,6 +2440,11 @@ impl Connection {
 
     // tkflyc-kms
     fn kms_gate_request(&mut self, peer_id: String, name: String, password_possible: bool) {
+        // Keep an unauthorized entry in the connection manager while waiting, as the stock
+        // code does at these call sites: a connection manager with no entries closes itself
+        // after 6 seconds and the connection is torn down with it (Data::CmErr). Its "Accept"
+        // is ignored while the gate is enabled, see the Data::Authorize arm in the main loop.
+        self.try_start_cm(peer_id.clone(), name.clone(), false);
         if self.kms_gate_pending {
             return;
         }
